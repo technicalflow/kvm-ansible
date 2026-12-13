@@ -408,6 +408,29 @@
         state: present
       become: true
 
+    # - name: Restrict EPEL metalink to selected countries
+    #   ansible.builtin.lineinfile:
+    #     path: /etc/yum.repos.d/epel.repo
+    #     regexp: '^metalink=https://mirrors\.fedoraproject\.org/metalink\?repo=epel-\$releasever\$\{stream:\+s\}&arch=\$basearch(&country=.*)?$'
+    #     line: 'metalink=https://mirrors.fedoraproject.org/metalink?repo=epel-$releasever${stream:+s}&arch=$basearch&country={{ epel_countries | join(",") }}'
+    #     backup: true
+    #   vars:
+    #     epel_countries: [DE, PL, CZ]
+
+    - name: Restrict repo metalinks to selected countries
+      ansible.builtin.replace:
+        path: "{{ item }}"
+        regexp: '^(metalink=https://mirrors\.(?:fedoraproject|centos)\.org/metalink\?.*?)(?:&country=[^&\s]*)?$'
+        replace: '\1&country={{ repo_countries | join(",") }}'
+        backup: true
+      loop:
+        - /etc/yum.repos.d/epel.repo
+        - /etc/yum.repos.d/epel-testing.repo
+        - /etc/yum.repos.d/centos.repo
+        - /etc/yum.repos.d/centos-addons.repo
+      vars:
+        repo_countries: [DE, PL, CZ]
+
     - name: Upgrade all installed packages OS-agnostic way
       ansible.builtin.dnf:
         name: "*"
