@@ -61,6 +61,9 @@
     # Kubernetes settings
     k8s_version: "v1.37"
     pod_network_cidr: "172.21.0.0/16"
+    service_cidr: "10.97.0.0/16"
+    k8s_cluster_name: "{{ vm_name_prefix[-4:] }}"
+    k8s_cluster_dns_domain: "{{ vm_name_prefix[-4:] }}.pinkrocket.pl"
     calico_version: "v3.32.1"
     remove_master_taint: true
     timezone: "Europe/Warsaw"
@@ -69,6 +72,11 @@
     # Must be a free address on the NAT network
     control_plane_vip: "{{ nat_net }}.200"
     control_plane_vip_port: 6443
+    # DNS name of the VIP: used as controlPlaneEndpoint (kubeadm adds it to the
+    # apiserver cert SANs) and resolved on every node via /etc/hosts.
+    # Keep it OUTSIDE k8s_cluster_dns_domain: CoreDNS is authoritative for that
+    # zone and returns NXDOMAIN to pods for unknown names under it.
+    control_plane_dns: "{{ vm_name_prefix[-4:] }}-api.pinkrocket.pl"
     # Re-check https://github.com/kube-vip/kube-vip/releases before bumping.
     kube_vip_version: "v1.2.4"
 
@@ -378,10 +386,14 @@
         calico_node_address_cidr: "{{ calico_node_address_cidr }}"
         control_plane_vip: "{{ control_plane_vip }}"
         control_plane_vip_port: "{{ control_plane_vip_port }}"
+        control_plane_dns: "{{ control_plane_dns }}"
         kube_vip_version: "{{ kube_vip_version }}"
         remove_master_taint: "{{ remove_master_taint }}"
         install_addons: "{{ install_addons }}"
         is_fresh_install: "{{ is_fresh_install_map[item.vm_name] }}"
+        service_cidr: "{{ service_cidr }}"
+        k8s_cluster_name: "{{ k8s_cluster_name }}"
+        k8s_cluster_dns_domain: "{{ k8s_cluster_dns_domain }}"
       loop: "{{ vms }}"
       loop_control:
         loop_var: item
@@ -457,6 +469,14 @@
             line: "{{ hostvars[item]['static_ip'].split('/')[0] }} {{ hostvars[item]['vm_name'] }}"
             state: present
           loop: "{{ groups['spawned_vms'] }}"
+
+        - name: Add kube-vip API endpoint name to /etc/hosts
+          ansible.builtin.lineinfile:
+            path: /etc/hosts
+            regexp: "^{{ control_plane_vip | regex_escape }}\\s+"
+            line: "{{ control_plane_vip }} {{ control_plane_dns }}"
+            state: present
+          when: num_masters > 1
 
         - name: Ensure the admin user exists
           ansible.builtin.user:
@@ -663,6 +683,7 @@
           net.bridge.bridge-nf-call-iptables = 1
           net.bridge.bridge-nf-call-ip6tables = 1
           net.ipv4.ip_forward = 1
+          net.ipv6.conf.all.forwarding = 1
           net.core.rmem_max = 262144
           net.core.wmem_max = 262144
           net.ipv4.tcp_rmem = 4096 87380 33554432
@@ -899,15 +920,43 @@
 
     # certSANs are stored in kubeadm-config and reused by joining masters, so
     # list every master's br0 IP here to allow API access over br0.
+    # kubeadm adds only the controlPlaneEndpoint host (the DNS name) on its own;
+    # the VIP IP must be listed explicitly.
+    - name: Write kubeadm cluster configuration
+      ansible.builtin.copy:
+        dest: /etc/kubernetes/kubeadm-init.yaml
+        content: |
+          apiVersion: kubeadm.k8s.io/v1beta4
+          kind: InitConfiguration
+          localAPIEndpoint:
+            advertiseAddress: "{{ node_ip }}"
+          nodeRegistration:
+            name: "{{ vm_name }}"
+          ---
+          apiVersion: kubeadm.k8s.io/v1beta4
+          kind: ClusterConfiguration
+          clusterName: "{{ k8s_cluster_name }}"
+          networking:
+            podSubnet: "{{ pod_network_cidr }}"
+            serviceSubnet: "{{ service_cidr }}"
+            dnsDomain: "{{ k8s_cluster_dns_domain }}"
+          apiServer:
+            certSANs:
+          {% for master in groups['k8s_masters'] %}
+              - "{{ hostvars[master]['br0_ip'] | regex_replace('/.*$', '') }}"
+          {% endfor %}
+          {% if num_masters > 1 %}
+              - "{{ control_plane_vip }}"
+          controlPlaneEndpoint: "{{ control_plane_dns }}:{{ control_plane_vip_port }}"
+          {% endif %}
+        owner: root
+        group: root
+        mode: "0644"
+
     - name: Initialize Kubernetes cluster with kubeadm
       ansible.builtin.command: >
-        kubeadm init
-        --pod-network-cidr={{ pod_network_cidr }}
-        --apiserver-advertise-address={{ node_ip }}
-        --apiserver-cert-extra-sans={{ groups['k8s_masters'] | map('extract', hostvars, 'br0_ip') | map('regex_replace', '/.*$', '') | join(',') }}
-        --node-name={{ vm_name }}
-        --service-cidr=10.96.0.0/16
-        {{ ('--control-plane-endpoint=' ~ control_plane_vip ~ ':' ~ control_plane_vip_port ~ ' --upload-certs') if num_masters > 1 else '' }}
+        kubeadm init --config=/etc/kubernetes/kubeadm-init.yaml
+        {{ '--upload-certs' if num_masters > 1 else '' }}
       when: not k8s_admin_conf.stat.exists
 
     - name: Wait for kubelet after control-plane bootstrap
@@ -955,13 +1004,18 @@
         group: "users"
         mode: "0600"
 
-    - name: Wait for kube-vip HA endpoint to become reachable
+    # Validates the apiserver cert against the cluster CA for both the VIP IP and
+    # the DNS name, so a missing SAN fails here rather than at join time.
+    - name: Wait for kube-vip HA endpoint to become reachable with a valid certificate
       ansible.builtin.uri:
-        url: "https://{{ control_plane_vip }}:{{ control_plane_vip_port }}/healthz"
-        validate_certs: false
+        url: "https://{{ item }}:{{ control_plane_vip_port }}/healthz"
+        ca_path: /etc/kubernetes/pki/ca.crt
         status_code: 200
+      loop:
+        - "{{ control_plane_vip }}"
+        - "{{ control_plane_dns }}"
       register: vip_healthz_check
-      until: vip_healthz_check.status == 200
+      until: vip_healthz_check is succeeded
       retries: 20
       delay: 5
       when: num_masters > 1
@@ -1116,7 +1170,7 @@
 
     - name: Join additional master node to cluster as control-plane
       ansible.builtin.command: >
-        kubeadm join {{ control_plane_vip }}:{{ control_plane_vip_port }}
+        kubeadm join {{ control_plane_dns }}:{{ control_plane_vip_port }}
         --token {{ hostvars[groups['k8s_masters'][0]]['k8s_join_token'] }}
         --discovery-token-ca-cert-hash sha256:{{ hostvars[groups['k8s_masters'][0]]['k8s_ca_cert_hash'] }}
         --control-plane
@@ -1182,7 +1236,7 @@
 
     - name: Join worker node to Kubernetes cluster
       ansible.builtin.command: >
-        kubeadm join {{ (control_plane_vip ~ ':' ~ control_plane_vip_port if num_masters > 1 else hostvars[groups['k8s_masters'][0]]['node_ip'] ~ ':6443') }}
+        kubeadm join {{ (control_plane_dns ~ ':' ~ control_plane_vip_port if num_masters > 1 else hostvars[groups['k8s_masters'][0]]['node_ip'] ~ ':6443') }}
         --token {{ hostvars[groups['k8s_masters'][0]]['k8s_join_token'] }}
         --discovery-token-ca-cert-hash sha256:{{ hostvars[groups['k8s_masters'][0]]['k8s_ca_cert_hash'] }}
       when: not kubelet_conf.stat.exists
