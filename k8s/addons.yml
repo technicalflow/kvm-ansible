@@ -22,7 +22,7 @@
     longhorn_data_path: "/var/lib/longhorn"
     longhorn_volume_name: "longhorn-vol"
     longhorn_volume_namespace: "default"
-    longhorn_volume_size: "8Gi"
+    longhorn_volume_size: "1Gi"
 
   tasks:
     - name: Skip host — already provisioned
@@ -246,6 +246,7 @@
             --namespace {{ longhorn_namespace }}
             --create-namespace
             --set defaultSettings.defaultReplicaCount={{ longhorn_replica_count }}
+            --set persistence.defaultClassReplicaCount={{ longhorn_replica_count }}
             --set defaultSettings.defaultDataPath={{ longhorn_data_path }}
             --wait
             --timeout 10m

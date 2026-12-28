@@ -60,10 +60,11 @@
 
     # Kubernetes settings
     k8s_version: "v1.37"
-    pod_network_cidr: "172.21.0.0/16"
+    pod_network_cidr: "172.27.0.0/16"
     service_cidr: "10.97.0.0/16"
+    dns_domain: "pinkrocket.pl"
     k8s_cluster_name: "{{ vm_name_prefix[-4:] }}"
-    k8s_cluster_dns_domain: "{{ vm_name_prefix[-4:] }}.pinkrocket.pl"
+    k8s_cluster_dns_domain: "{{ vm_name_prefix[-4:] }}.{{ dns_domain }}"
     calico_version: "v3.32.1"
     remove_master_taint: true
     timezone: "Europe/Warsaw"
@@ -76,9 +77,9 @@
     # apiserver cert SANs) and resolved on every node via /etc/hosts.
     # Keep it OUTSIDE k8s_cluster_dns_domain: CoreDNS is authoritative for that
     # zone and returns NXDOMAIN to pods for unknown names under it.
-    control_plane_dns: "{{ vm_name_prefix[-4:] }}-api.pinkrocket.pl"
+    control_plane_dns: "{{ vm_name_prefix[-4:] }}-api.{{ dns_domain }}"
     # Re-check https://github.com/kube-vip/kube-vip/releases before bumping.
-    kube_vip_version: "v1.2.4"
+    kube_vip_version: "v1.3.3"
 
     admin_user: "madmin"
     ssh_pub_key_file: "/home/madmin/.ssh/ansible.pub"

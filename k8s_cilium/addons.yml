@@ -1,5 +1,5 @@
 ---
-- name: Provision Helm, MetalLB, Metrics Server, Traefik, and Longhorn
+- name: Provision Helm, MetalLB, Metrics Server, NGINX Gateway Fabric, and Longhorn
   hosts: k8s_masters[0]
   gather_facts: false
   environment:
@@ -9,14 +9,17 @@
     INSTALLHELM: true
     INSTALLMETALLB: true
     INSTALLMETRICSSERVER: true
-    INSTALLTRAEFIK: true
+    INSTALLNGF: true
     INSTALLLONGHORN: true
     PUBLISH_LONGHORN_UI: true
 
     metallb_version: "v0.16.2"
     metallb_ip_range: "192.168.50.128/29"
     metrics_server_version: "v0.9.1"
-    traefik_namespace: "traefik"
+    gateway_api_version: "v1.7.0" # must match the NGF release
+    ngf_version: "2.9.2"
+    ngf_namespace: "nginx-gateway"
+    ngf_gateway_name: "shared-gateway"
     longhorn_namespace: "longhorn-system"
     longhorn_replica_count: "{{ (num_masters | int) + (num_workers | int) }}"
     longhorn_data_path: "/var/lib/longhorn"
@@ -193,36 +196,72 @@
           changed_when: false
 
     # -------------------------------------------------------------------------
-    # 4. Install Traefik Ingress Controller (via Helm)
+    # 4. Install NGINX Gateway Fabric (Gateway API, via Helm)
     # -------------------------------------------------------------------------
-    - name: Install Traefik Ingress Controller
-      when: (INSTALLTRAEFIK | bool) and (INSTALLMETALLB | bool) and (INSTALLHELM | bool)
+    - name: Install NGINX Gateway Fabric
+      when: (INSTALLNGF | bool) and (INSTALLMETALLB | bool) and (INSTALLHELM | bool)
       block:
-        - name: Add Traefik Helm repository
-          ansible.builtin.command: helm repo add traefik https://traefik.github.io/charts --force-update
+        - name: Download Gateway API CRDs
+          ansible.builtin.get_url:
+            url: "https://github.com/kubernetes-sigs/gateway-api/releases/download/{{ gateway_api_version }}/standard-install.yaml"
+            dest: /opt/gateway-api.yaml
+            mode: "0644"
+
+        - name: Apply Gateway API CRDs
+          ansible.builtin.command: kubectl apply --server-side -f /opt/gateway-api.yaml
           changed_when: true
 
-        - name: Update Helm repositories
-          ansible.builtin.command: helm repo update
-          changed_when: true
-
-        - name: Install or upgrade Traefik Ingress Controller via Helm
+        # Policy "Cluster": MetalLB announces from control-plane nodes, which may run no NGINX pod.
+        - name: Install or upgrade NGINX Gateway Fabric via Helm
           ansible.builtin.command: >
-            helm upgrade --install traefik traefik/traefik
-            --namespace {{ traefik_namespace }}
+            helm upgrade --install ngf oci://ghcr.io/nginx/charts/nginx-gateway-fabric
+            --version {{ ngf_version }}
+            --namespace {{ ngf_namespace }}
             --create-namespace
+            --set nginx.service.externalTrafficPolicy=Cluster
             --wait
-            --timeout 2m
+            --timeout 5m
           changed_when: true
 
-        - name: Get Traefik LoadBalancer service status
-          ansible.builtin.command: kubectl get svc -n {{ traefik_namespace }} -o wide
-          register: traefik_svc
+        - name: Create shared Gateway manifest
+          ansible.builtin.copy:
+            dest: /opt/ngf-gateway.yaml
+            mode: "0644"
+            content: |
+              apiVersion: gateway.networking.k8s.io/v1
+              kind: Gateway
+              metadata:
+                name: {{ ngf_gateway_name }}
+                namespace: {{ ngf_namespace }}
+              spec:
+                gatewayClassName: nginx
+                listeners:
+                  - name: http
+                    protocol: HTTP
+                    port: 80
+                    allowedRoutes:
+                      namespaces:
+                        from: All
+
+        - name: Apply shared Gateway
+          ansible.builtin.command: kubectl apply -f /opt/ngf-gateway.yaml
+          changed_when: true
+
+        - name: Wait for shared Gateway to be programmed
+          ansible.builtin.command: >
+            kubectl wait --namespace {{ ngf_namespace }}
+            --for=condition=Programmed gateway/{{ ngf_gateway_name }}
+            --timeout=180s
           changed_when: false
 
-        - name: Display Traefik service details
+        - name: Get shared Gateway status
+          ansible.builtin.command: kubectl get gateway,svc -n {{ ngf_namespace }} -o wide
+          register: ngf_status
+          changed_when: false
+
+        - name: Display shared Gateway details
           ansible.builtin.debug:
-            var: traefik_svc.stdout_lines
+            var: ngf_status.stdout_lines
 
     # -------------------------------------------------------------------------
     # 5. Install Longhorn Storage (via Helm)
@@ -244,6 +283,7 @@
             --namespace {{ longhorn_namespace }}
             --create-namespace
             --set defaultSettings.defaultReplicaCount={{ longhorn_replica_count }}
+            --set persistence.defaultClassReplicaCount={{ longhorn_replica_count }}
             --set defaultSettings.defaultDataPath={{ longhorn_data_path }}
             --wait
             --timeout 10m
@@ -264,44 +304,44 @@
           ansible.builtin.debug:
             var: longhorn_pods.stdout_lines
 
-        - name: Create Longhorn PersistentVolumeClaim manifest
-          ansible.builtin.copy:
-            dest: /opt/longhorn-pvc.yaml
-            mode: "0644"
-            content: |
-              apiVersion: v1
-              kind: PersistentVolumeClaim
-              metadata:
-                name: {{ longhorn_volume_name }}
-                namespace: {{ longhorn_volume_namespace }}
-              spec:
-                accessModes:
-                  - ReadWriteOnce
-                storageClassName: longhorn
-                resources:
-                  requests:
-                    storage: {{ longhorn_volume_size }}
+        # - name: Create Longhorn PersistentVolumeClaim manifest
+        #   ansible.builtin.copy:
+        #     dest: /opt/longhorn-pvc.yaml
+        #     mode: "0644"
+        #     content: |
+        #       apiVersion: v1
+        #       kind: PersistentVolumeClaim
+        #       metadata:
+        #         name: {{ longhorn_volume_name }}
+        #         namespace: {{ longhorn_volume_namespace }}
+        #       spec:
+        #         accessModes:
+        #           - ReadWriteOnce
+        #         storageClassName: longhorn
+        #         resources:
+        #           requests:
+        #             storage: {{ longhorn_volume_size }}
 
-        - name: Apply Longhorn PersistentVolumeClaim manifest
-          ansible.builtin.command: kubectl apply -f /opt/longhorn-pvc.yaml
-          changed_when: true
+        # - name: Apply Longhorn PersistentVolumeClaim manifest
+        #   ansible.builtin.command: kubectl apply -f /opt/longhorn-pvc.yaml
+        #   changed_when: true
 
-        - name: Wait for Longhorn PVC to become Bound
-          ansible.builtin.command: >
-            kubectl wait --namespace {{ longhorn_volume_namespace }}
-            --for=jsonpath='{.status.phase}'=Bound
-            pvc/{{ longhorn_volume_name }}
-            --timeout=180s
-          changed_when: false
+        # - name: Wait for Longhorn PVC to become Bound
+        #   ansible.builtin.command: >
+        #     kubectl wait --namespace {{ longhorn_volume_namespace }}
+        #     --for=jsonpath='{.status.phase}'=Bound
+        #     pvc/{{ longhorn_volume_name }}
+        #     --timeout=180s
+        #   changed_when: false
 
-        - name: Get Longhorn PVC status
-          ansible.builtin.command: kubectl get pvc {{ longhorn_volume_name }} -n {{ longhorn_volume_namespace }} -o wide
-          register: longhorn_pvc
-          changed_when: false
+        # - name: Get Longhorn PVC status
+        #   ansible.builtin.command: kubectl get pvc {{ longhorn_volume_name }} -n {{ longhorn_volume_namespace }} -o wide
+        #   register: longhorn_pvc
+        #   changed_when: false
 
-        - name: Display Longhorn PVC status
-          ansible.builtin.debug:
-            var: longhorn_pvc.stdout_lines
+        # - name: Display Longhorn PVC status
+        #   ansible.builtin.debug:
+        #     var: longhorn_pvc.stdout_lines
 
         - name: Load Balancer Service for Longhorn UI
           when: (PUBLISH_LONGHORN_UI | bool) and (INSTALLLONGHORN | bool) and (INSTALLMETALLB | bool) and (INSTALLHELM | bool)
