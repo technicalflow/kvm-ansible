@@ -35,19 +35,19 @@
     master_disk_size: "32G"
     master_extra_disk_size: "30G"
     master_vm_vcpus: 4
-    master_vm_memory_kb: 2097152 # 2048 MB
+    master_vm_memory_kb: 4194304 # 4096 MB
 
     # Worker VM resources (from Vagrantfile: 4 CPUs, 2048 MB)
     worker_disk_size: "32G"
     worker_extra_disk_size: "30G"
     worker_vm_vcpus: 4
-    worker_vm_memory_kb: 2097152 # 2048 MB
+    worker_vm_memory_kb: 4194304 # 4096 MB
 
     # Kubernetes settings
     k8s_version: "v1.36"
-    pod_network_cidr: "172.22.0.0/16"
-    cilium_version: "1.20.4"
-    cilium_cli_version: "v0.20.2"
+    pod_network_cidr: "172.23.0.0/16"
+    cilium_version: "1.20.6"
+    cilium_cli_version: "v0.20.3"
     remove_master_taint: true
 
     timezone: "Europe/Warsaw"
@@ -319,7 +319,7 @@
         state: running
       loop: "{{ vms }}"
       loop_control:
-        pause: 5
+        pause: 10
 
     - name: Ensure guest agent is responding
       ansible.builtin.command: "virsh -c qemu:///system guestinfo {{ item.vm_name }}"
