@@ -287,6 +287,12 @@
       ansible.builtin.meta: end_host
       when: not is_fresh_install
 
+    - name: Wait for system to become reachable
+      ansible.builtin.wait_for_connection:
+        delay: 10
+        sleep: 5
+        timeout: 30
+
     - name: System settings and static WAN address (DHCP address kept for now)
       no_log: true
       vyos.vyos.vyos_config:

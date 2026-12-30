@@ -471,6 +471,7 @@
         immediate: true
         state: enabled
       loop:
+        - "5001"
         - "6443"
         - "6444"
         - "2379"

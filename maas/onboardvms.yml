@@ -21,11 +21,11 @@
     maas_admin_user: "maasadmin"
     maas_url: "http://192.168.110.210:5240/MAAS"
     vms:
-      - vm_name: "maaspxe1"
+      - vm_name: "msksidb13maas10"
         mac_address: "52:54:00:11:00:01"
-      - vm_name: "maaspxe2"
+      - vm_name: "msksidb13maas11"
         mac_address: "52:54:00:11:00:02"
-      - vm_name: "maaspxe3"
+      - vm_name: "msksidb13maas12"
         mac_address: "52:54:00:11:00:03"
 
   tasks:
@@ -56,7 +56,7 @@
             hostname="{{ item.vm_name }}" \
             architecture="amd64/generic" \
             mac_addresses="{{ item.mac_address }}" \
-            power_type="Manual"
+            power_type="manual"
         fi
       args:
         executable: /bin/bash
