@@ -13,6 +13,7 @@
     INSTALLLONGHORN: true
     PUBLISH_LONGHORN_UI: true
 
+    # kube_vip_version: "v1.3.3" # taken from localdeploy.yml
     kube_vip_cloud_provider_version: "v0.0.13"
     kube_vip_lb_ip_range: "192.168.50.120/29"
     # Distinct from :2112 used by the HA control-plane static pod when num_masters > 1.
@@ -122,7 +123,7 @@
             content: |
               apiVersion: v1
               kind: ConfigMap
-              metadata:kube_vip_version
+              metadata:
                 name: kubevip
                 namespace: kube-system
               data:
@@ -230,11 +231,30 @@
           ansible.builtin.command: helm repo update
           changed_when: true
 
+        # Pin Traefik to control-plane nodes (which host br0) and preserve client source IPs.
+        - name: Create Traefik Helm values file
+          ansible.builtin.copy:
+            dest: /opt/traefik-values.yaml
+            mode: "0644"
+            content: |
+              deployment:
+                kind: DaemonSet
+              nodeSelector:
+                node-role.kubernetes.io/control-plane: ""
+              tolerations:
+                - key: node-role.kubernetes.io/control-plane
+                  operator: Exists
+                  effect: NoSchedule
+              service:
+                spec:
+                  externalTrafficPolicy: Local
+
         - name: Install or upgrade Traefik Ingress Controller via Helm
           ansible.builtin.command: >
             helm upgrade --install traefik traefik/traefik
             --namespace {{ traefik_namespace }}
             --create-namespace
+            --values /opt/traefik-values.yaml
             --wait
             --timeout 2m
           changed_when: true

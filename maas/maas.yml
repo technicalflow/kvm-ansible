@@ -28,8 +28,8 @@
     juju_controller_channel: "3.6/stable"
     juju_snap_channel: "3.6/stable"
     # lxdbr0 (Juju controller network) - routed via the MAAS VM so MAAS machines can reach the controller
-    lxd_bridge_ip: "172.22.0.1"
-    lxd_bridge_net: "172.22.0.0"
+    lxd_bridge_ip: "172.18.0.1"
+    lxd_bridge_net: "172.18.0.0"
     lxd_bridge_prefix: 24
     maas_db_user: "maas"
     maas_db_password: "dbpassword"
