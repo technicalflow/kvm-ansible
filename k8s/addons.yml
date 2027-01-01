@@ -1,5 +1,5 @@
 ---
-- name: Provision Helm, MetalLB, Metrics Server, Traefik, and Longhorn
+- name: Provision Helm, kube-vip LoadBalancer, Metrics Server, Traefik, and Longhorn
   hosts: "{{ (groups['k8s_masters'] | default([]))[:1] }}"
   gather_facts: true
   environment:
@@ -7,14 +7,16 @@
     HOME: /root
   vars:
     INSTALLHELM: true
-    INSTALLMETALLB: true
+    INSTALLKUBEVIPLB: true
     INSTALLMETRICSSERVER: true
     INSTALLTRAEFIK: true
     INSTALLLONGHORN: true
     PUBLISH_LONGHORN_UI: true
 
-    metallb_version: "v0.16.2"
-    metallb_ip_range: "192.168.50.120/29"
+    kube_vip_cloud_provider_version: "v0.0.13"
+    kube_vip_lb_ip_range: "192.168.50.120/29"
+    # Distinct from :2112 used by the HA control-plane static pod when num_masters > 1.
+    kube_vip_lb_prometheus_port: ":2113"
     metrics_server_version: "v0.9.1"
     traefik_namespace: "traefik"
     longhorn_namespace: "longhorn-system"
@@ -62,12 +64,12 @@
           changed_when: true
 
     # -------------------------------------------------------------------------
-    # 2. Install & Configure MetalLB (via Official Manifests)
+    # 2. Install & Configure kube-vip LoadBalancer (DaemonSet + Cloud Provider)
     # -------------------------------------------------------------------------
-    - name: Install and configure MetalLB
-      when: INSTALLMETALLB | bool
+    - name: Install and configure kube-vip LoadBalancer
+      when: INSTALLKUBEVIPLB | bool
       block:
-        - name: Enable strictARP in kube-proxy ConfigMap for MetalLB
+        - name: Enable strictARP in kube-proxy ConfigMap
           ansible.builtin.shell: |
             kubectl get configmap kube-proxy -n kube-system -o yaml \
               | sed -e "s/strictARP: false/strictARP: true/" \
@@ -76,34 +78,9 @@
             executable: /bin/bash
           changed_when: true
 
-        - name: Download MetalLB manifest
-          ansible.builtin.get_url:
-            url: "https://raw.githubusercontent.com/metallb/metallb/{{ metallb_version }}/config/manifests/metallb-native.yaml"
-            dest: /opt/metallb-native.yaml
-            mode: "0644"
-
-        - name: Apply MetalLB manifest
-          ansible.builtin.command: kubectl apply -f /opt/metallb-native.yaml
-          changed_when: true
-
-        - name: Wait for MetalLB controller deployment to become available
-          ansible.builtin.command: >
-            kubectl wait --namespace metallb-system
-            --for=condition=Available deployment/controller
-            --timeout=180s
-          changed_when: false
-
-        - name: Wait for MetalLB speaker pods to become ready
-          ansible.builtin.command: >
-            kubectl wait --namespace metallb-system
-            --for=condition=Ready pod
-            --selector=component=speaker
-            --timeout=180s
-          changed_when: false
-
         - name: Resolve public network interface
           ansible.builtin.set_fact:
-            metallb_interface: >-
+            kube_vip_lb_interface: >-
               {{
                 ansible_facts.interfaces
                 | map('extract', ansible_facts)
@@ -116,39 +93,11 @@
         - name: Verify public network interface was found
           ansible.builtin.assert:
             that:
-              - metallb_interface is defined
-              - metallb_interface | length > 0
+              - kube_vip_lb_interface is defined
+              - kube_vip_lb_interface | length > 0
             fail_msg: "Could not identify the public br0 interface for MAC {{ br0_mac }}"
 
-        - name: Create MetalLB IPAddressPool and L2Advertisement manifest
-          ansible.builtin.copy:
-            dest: /opt/metallb-config.yaml
-            mode: "0644"
-            content: |
-              apiVersion: metallb.io/v1beta1
-              kind: IPAddressPool
-              metadata:
-                name: br0-pool
-                namespace: metallb-system
-              spec:
-                addresses:
-                  - {{ metallb_ip_range }}
-              ---
-              apiVersion: metallb.io/v1beta1
-              kind: L2Advertisement
-              metadata:
-                name: br0-l2-adv
-                namespace: metallb-system
-              spec:
-                ipAddressPools:
-                  - br0-pool
-                interfaces:
-                  - {{ metallb_interface }}
-                nodeSelectors:
-                  - matchLabels:
-                      node-role.kubernetes.io/control-plane: ""
-
-        # kubeadm sets this label on every control-plane node; MetalLB skips labelled nodes.
+        # kubeadm sets this label on every control-plane node; remove it so masters can host LoadBalancer VIPs.
         - name: Allow control-plane nodes to announce LoadBalancer IPs
           ansible.builtin.command: >
             kubectl label node {{ item }}
@@ -156,13 +105,86 @@
           loop: "{{ groups['k8s_masters'] }}"
           changed_when: true
 
-        - name: Apply MetalLB IPAddressPool and L2Advertisement configuration
-          ansible.builtin.command: kubectl apply -f /opt/metallb-config.yaml
-          retries: 5
-          delay: 5
-          register: metallb_cfg_apply
-          until: metallb_cfg_apply.rc == 0
+        - name: Download kube-vip RBAC manifest
+          ansible.builtin.get_url:
+            url: "https://kube-vip.io/manifests/rbac.yaml"
+            dest: /opt/kube-vip-rbac.yaml
+            mode: "0644"
+
+        - name: Apply kube-vip RBAC manifest
+          ansible.builtin.command: kubectl apply -f /opt/kube-vip-rbac.yaml
           changed_when: true
+
+        - name: Create kube-vip IP pool ConfigMap manifest
+          ansible.builtin.copy:
+            dest: /opt/kube-vip-configmap.yaml
+            mode: "0644"
+            content: |
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:kube_vip_version
+                name: kubevip
+                namespace: kube-system
+              data:
+                cidr-global: "{{ kube_vip_lb_ip_range }}"
+
+        - name: Apply kube-vip IP pool ConfigMap
+          ansible.builtin.command: kubectl apply -f /opt/kube-vip-configmap.yaml
+          changed_when: true
+
+        - name: Download kube-vip-cloud-provider manifest
+          ansible.builtin.get_url:
+            url: "https://raw.githubusercontent.com/kube-vip/kube-vip-cloud-provider/{{ kube_vip_cloud_provider_version }}/manifest/kube-vip-cloud-controller.yaml"
+            dest: /opt/kube-vip-cloud-controller.yaml
+            mode: "0644"
+
+        - name: Pin kube-vip-cloud-provider image version
+          ansible.builtin.replace:
+            path: /opt/kube-vip-cloud-controller.yaml
+            regexp: 'image:\s*ghcr\.io/kube-vip/kube-vip-cloud-provider:\S+'
+            replace: "image: ghcr.io/kube-vip/kube-vip-cloud-provider:{{ kube_vip_cloud_provider_version }}"
+
+        - name: Apply kube-vip-cloud-provider manifest
+          ansible.builtin.command: kubectl apply -f /opt/kube-vip-cloud-controller.yaml
+          changed_when: true
+
+        - name: Wait for kube-vip-cloud-provider deployment to become available
+          ansible.builtin.command: >
+            kubectl wait --namespace kube-system
+            --for=condition=Available deployment/kube-vip-cloud-provider
+            --timeout=180s
+          changed_when: false
+
+        # --taint pins scheduling to control-plane nodes (the only nodes with br0) and tolerates master taints.
+        - name: Generate kube-vip LoadBalancer DaemonSet manifest for control-plane nodes
+          ansible.builtin.shell: |
+            set -euo pipefail
+            ctr image pull ghcr.io/kube-vip/kube-vip:{{ kube_vip_version }}
+            ctr run --rm --net-host ghcr.io/kube-vip/kube-vip:{{ kube_vip_version }} kube-vip-ds-manifest-gen \
+              /kube-vip manifest daemonset \
+              --interface {{ kube_vip_lb_interface }} \
+              --inCluster \
+              --taint \
+              --services \
+              --arp \
+              --leaderElection \
+              --servicesElection \
+              --prometheusHTTPServer {{ kube_vip_lb_prometheus_port }} \
+              > /opt/kube-vip-ds.yaml
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Apply kube-vip LoadBalancer DaemonSet manifest
+          ansible.builtin.command: kubectl apply -f /opt/kube-vip-ds.yaml
+          changed_when: true
+
+        - name: Wait for kube-vip LoadBalancer DaemonSet rollout
+          ansible.builtin.command: >
+            kubectl rollout status daemonset/kube-vip-ds
+            --namespace kube-system
+            --timeout=180s
+          changed_when: false
 
     # -------------------------------------------------------------------------
     # 3. Install Metrics Server (via Official Manifests)
@@ -198,7 +220,7 @@
     # 4. Install Traefik Ingress Controller (via Helm)
     # -------------------------------------------------------------------------
     - name: Install Traefik Ingress Controller
-      when: (INSTALLTRAEFIK | bool) and (INSTALLMETALLB | bool) and (INSTALLHELM | bool)
+      when: (INSTALLTRAEFIK | bool) and (INSTALLKUBEVIPLB | bool) and (INSTALLHELM | bool)
       block:
         - name: Add Traefik Helm repository
           ansible.builtin.command: helm repo add traefik https://traefik.github.io/charts --force-update
@@ -307,7 +329,7 @@
             var: longhorn_pvc.stdout_lines
 
         - name: Load Balancer Service for Longhorn UI
-          when: (PUBLISH_LONGHORN_UI | bool) and (INSTALLLONGHORN | bool) and (INSTALLMETALLB | bool) and (INSTALLHELM | bool)
+          when: (PUBLISH_LONGHORN_UI | bool) and (INSTALLLONGHORN | bool) and (INSTALLKUBEVIPLB | bool) and (INSTALLHELM | bool)
           ansible.builtin.copy:
             dest: /opt/longhorn_lb.yaml
             mode: "0644"
@@ -331,4 +353,4 @@
           retries: 5
           delay: 1
           changed_when: true
-          when: (PUBLISH_LONGHORN_UI | bool) and (INSTALLLONGHORN | bool) and (INSTALLMETALLB | bool) and (INSTALLHELM | bool)
+          when: (PUBLISH_LONGHORN_UI | bool) and (INSTALLLONGHORN | bool) and (INSTALLKUBEVIPLB | bool) and (INSTALLHELM | bool)
